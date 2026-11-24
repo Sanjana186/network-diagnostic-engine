@@ -1,15 +1,8 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-const mockUseDiagnosticHistory = vi.hoisted(() => vi.fn());
-
-vi.mock('./useDiagnosticHistory.js', () => ({
-  useDiagnosticHistory: mockUseDiagnosticHistory
-}));
-
+import { getHistoryByHostname as filterHistoryByHostname } from './historyUtils.js';
 import { HistoryPanel } from './HistoryPanel.jsx';
 
-let hookState;
 let deleteRecord;
 let clearHistory;
 
@@ -56,28 +49,29 @@ function makeRecord({
 }
 
 function renderPanel(overrides = {}) {
-  hookState = {
+  const props = {
     history: [],
     isLoading: false,
     storageError: false,
     deleteRecord,
     clearHistory,
+    selectedRecordId: null,
+    onSelectRecord: vi.fn(),
+    currentResult: null,
     ...overrides
   };
-  return render(<HistoryPanel />);
+  props.getHistoryByHostname = overrides.getHistoryByHostname ?? vi.fn(
+    (hostname) => filterHistoryByHostname(props.history, hostname)
+  );
+  return {
+    ...render(<HistoryPanel {...props} />),
+    props
+  };
 }
 
 beforeEach(() => {
   deleteRecord = vi.fn().mockReturnValue({ success: true, deleted: true });
   clearHistory = vi.fn().mockReturnValue({ success: true });
-  hookState = {
-    history: [],
-    isLoading: false,
-    storageError: false,
-    deleteRecord,
-    clearHistory
-  };
-  mockUseDiagnosticHistory.mockReset().mockImplementation(() => hookState);
 });
 
 afterEach(() => {
@@ -166,6 +160,124 @@ describe('HistoryPanel rendering', () => {
   });
 });
 
+describe('comparison selection', () => {
+  it.each([
+    ['no current result', null],
+    ['invalid current URL', makeDiagnosticResponse({ url: 'not a URL' })],
+    ['missing current URL', { target: {} }]
+  ])('does not render Compare buttons with %s', (_description, currentResult) => {
+    renderPanel({
+      history: [makeRecord()],
+      currentResult
+    });
+
+    expect(screen.queryByRole('button', { name: /^Compare diagnostic/ }))
+      .not.toBeInTheDocument();
+  });
+
+  it('does not render Compare when there are no matching history records', () => {
+    renderPanel({
+      history: [
+        makeRecord({
+          id: 'other-host',
+          hostname: 'github.com',
+          result: makeDiagnosticResponse({ url: 'https://github.com/network-diagnostic' })
+        })
+      ],
+      currentResult: makeDiagnosticResponse()
+    });
+
+    expect(screen.queryByRole('button', { name: /^Compare diagnostic/ }))
+      .not.toBeInTheDocument();
+  });
+
+  it('offers Compare only for same-host records using the real history utility', () => {
+    const sameHost = makeRecord({ id: 'same-host' });
+    const otherHost = makeRecord({
+      id: 'other-host',
+      hostname: 'github.com',
+      result: makeDiagnosticResponse({ url: 'https://github.com/network-diagnostic' })
+    });
+
+    renderPanel({
+      history: [sameHost, otherHost],
+      currentResult: makeDiagnosticResponse({ url: 'https://EXAMPLE.com/current?run=1' })
+    });
+
+    expect(within(screen.getByRole('article', { name: 'Diagnostic history for example.com' }))
+      .getByRole('button', { name: /^Compare diagnostic/ })).toBeInTheDocument();
+    expect(within(screen.getByRole('article', { name: 'Diagnostic history for github.com' }))
+      .queryByRole('button', { name: /^Compare diagnostic/ })).not.toBeInTheDocument();
+  });
+
+  it('does not offer the exact current result object as a previous run', () => {
+    const currentResult = makeDiagnosticResponse();
+    const currentRecord = makeRecord({ id: 'current', result: currentResult });
+    const previousRecord = makeRecord({ id: 'previous' });
+
+    renderPanel({
+      history: [currentRecord, previousRecord],
+      currentResult
+    });
+
+    const articles = screen.getAllByRole('article');
+    expect(articles).toHaveLength(2);
+    expect(within(articles[0])
+      .queryByRole('button', { name: /^Compare diagnostic/ })).not.toBeInTheDocument();
+    expect(within(articles[1])
+      .getByRole('button', { name: /^Compare diagnostic/ })).toBeInTheDocument();
+  });
+
+  it('passes the chosen record ID to onSelectRecord', () => {
+    const onSelectRecord = vi.fn();
+    const record = makeRecord({ id: 'select-this' });
+    renderPanel({
+      history: [record],
+      currentResult: makeDiagnosticResponse(),
+      onSelectRecord
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /^Compare diagnostic/ }));
+
+    expect(onSelectRecord).toHaveBeenCalledOnce();
+    expect(onSelectRecord).toHaveBeenCalledWith('select-this');
+  });
+
+  it('marks the selected record and allows another eligible record to replace it', () => {
+    const onSelectRecord = vi.fn();
+    const first = makeRecord({ id: 'first' });
+    const second = makeRecord({ id: 'second' });
+    const { rerender, props } = renderPanel({
+      history: [first, second],
+      currentResult: makeDiagnosticResponse(),
+      selectedRecordId: 'first',
+      onSelectRecord
+    });
+
+    const articles = screen.getAllByRole('article');
+    const firstCompare = within(articles[0]).getByRole('button', { name: /^Compare diagnostic/ });
+    const secondCompare = within(articles[1]).getByRole('button', { name: /^Compare diagnostic/ });
+
+    expect(firstCompare).toHaveAttribute('aria-pressed', 'true');
+    expect(within(articles[0]).getByText('Selected for comparison')).toBeInTheDocument();
+    expect(secondCompare).toHaveAttribute('aria-pressed', 'false');
+
+    fireEvent.click(secondCompare);
+    expect(onSelectRecord).toHaveBeenCalledWith('second');
+
+    rerender(<HistoryPanel {...props} selectedRecordId="second" />);
+
+    const updatedArticles = screen.getAllByRole('article');
+    expect(within(updatedArticles[0])
+      .getByRole('button', { name: /^Compare diagnostic/ })).toHaveAttribute('aria-pressed', 'false');
+    expect(within(updatedArticles[0]).queryByText('Selected for comparison'))
+      .not.toBeInTheDocument();
+    expect(within(updatedArticles[1])
+      .getByRole('button', { name: /^Compare diagnostic/ })).toHaveAttribute('aria-pressed', 'true');
+    expect(within(updatedArticles[1]).getByText('Selected for comparison')).toBeInTheDocument();
+  });
+});
+
 describe('loading and empty states', () => {
   it('shows loading status without showing the empty-history message', () => {
     renderPanel({ isLoading: true });
@@ -175,19 +287,14 @@ describe('loading and empty states', () => {
   });
 
   it('shows loaded records once loading completes', () => {
-    hookState = {
+    const { rerender, props } = renderPanel({
       history: [makeRecord()],
-      isLoading: true,
-      storageError: false,
-      deleteRecord,
-      clearHistory
-    };
-    const { rerender } = render(<HistoryPanel />);
+      isLoading: true
+    });
     expect(screen.getByRole('status')).toBeInTheDocument();
     expect(screen.queryByRole('article')).not.toBeInTheDocument();
 
-    hookState = { ...hookState, isLoading: false };
-    rerender(<HistoryPanel />);
+    rerender(<HistoryPanel {...props} isLoading={false} />);
 
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
     expect(screen.getByRole('article')).toBeInTheDocument();

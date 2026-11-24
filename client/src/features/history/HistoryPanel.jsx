@@ -7,7 +7,7 @@ import {
   Trash2,
   X
 } from 'lucide-react';
-import { useDiagnosticHistory } from './useDiagnosticHistory.js';
+import { normalizeHostname } from './historyUtils.js';
 
 function formatDuration(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
@@ -52,18 +52,31 @@ function severityClass(severity) {
   }
 }
 
-export function HistoryPanel() {
-  const {
-    history,
-    isLoading,
-    storageError,
-    deleteRecord,
-    clearHistory
-  } = useDiagnosticHistory();
+export function HistoryPanel({
+  history,
+  isLoading,
+  storageError,
+  deleteRecord,
+  clearHistory,
+  getHistoryByHostname,
+  selectedRecordId,
+  onSelectRecord,
+  currentResult
+}) {
   const [pendingDeleteId, setPendingDeleteId] = useState(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [operationError, setOperationError] = useState('');
-  const records = Array.isArray(history) ? history : [];
+  const records = history;
+  const currentHostname = currentResult
+    ? normalizeHostname(currentResult.target?.url)
+    : null;
+  const comparableRecordIds = currentHostname
+    ? new Set(
+      getHistoryByHostname(currentHostname)
+        .filter((record) => record.result !== currentResult)
+        .map((record) => record.id)
+    )
+    : new Set();
 
   const handleDelete = (id) => {
     const outcome = deleteRecord(id);
@@ -210,6 +223,8 @@ export function HistoryPanel() {
               : 'Unavailable';
             const recordId = typeof record?.id === 'string' ? record.id : '';
             const isConfirmingDelete = pendingDeleteId === recordId && recordId !== '';
+            const isComparable = comparableRecordIds.has(recordId);
+            const isSelected = isComparable && recordId === selectedRecordId;
 
             return (
               <li
@@ -235,43 +250,68 @@ export function HistoryPanel() {
                       </p>
                     </div>
 
-                    {isConfirmingDelete ? (
-                      <div
-                        aria-label={`Confirm deleting history for ${hostname}`}
-                        className="flex shrink-0 flex-wrap items-center gap-2"
-                        role="group"
-                      >
-                        <span className="text-xs text-rose-200">Delete this run?</span>
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      {isComparable && (
+                        <>
+                          <button
+                            aria-label={`Compare diagnostic from ${formatTimestamp(record.timestamp)} for ${hostname}`}
+                            aria-pressed={isSelected}
+                            className={`inline-flex items-center justify-center rounded border px-2.5 py-1.5 text-xs transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400 ${
+                              isSelected
+                                ? 'border-indigo-500/40 bg-indigo-500/10 text-indigo-200'
+                                : 'border-white/10 text-slate-400 hover:border-white/20 hover:text-white'
+                            }`}
+                            onClick={() => onSelectRecord(record.id)}
+                            type="button"
+                          >
+                            Compare
+                          </button>
+                          {isSelected && (
+                            <span className="text-[10px] font-mono text-indigo-300">
+                              Selected for comparison
+                            </span>
+                          )}
+                        </>
+                      )}
+
+                      {isConfirmingDelete ? (
+                        <div
+                          aria-label={`Confirm deleting history for ${hostname}`}
+                          className="flex shrink-0 flex-wrap items-center gap-2"
+                          role="group"
+                        >
+                          <span className="text-xs text-rose-200">Delete this run?</span>
+                          <button
+                            className="rounded border border-white/15 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400"
+                            onClick={() => setPendingDeleteId(null)}
+                            type="button"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            className="rounded border border-rose-500/40 bg-rose-500/15 px-2.5 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 focus-visible:outline focus-visible:outline-2 focus-visible:outline-rose-300"
+                            onClick={() => handleDelete(recordId)}
+                            type="button"
+                          >
+                            Confirm delete
+                          </button>
+                        </div>
+                      ) : (
                         <button
-                          className="rounded border border-white/15 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400"
-                          onClick={() => setPendingDeleteId(null)}
+                          aria-label={`Delete diagnostic for ${hostname}`}
+                          className="inline-flex shrink-0 items-center justify-center gap-1.5 self-start rounded border border-white/10 px-2.5 py-1.5 text-xs text-slate-400 transition-colors hover:border-rose-500/40 hover:text-rose-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400"
+                          onClick={() => {
+                            setOperationError('');
+                            setConfirmClear(false);
+                            setPendingDeleteId(recordId);
+                          }}
                           type="button"
                         >
-                          Cancel
+                          <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
+                          Delete
                         </button>
-                        <button
-                          className="rounded border border-rose-500/40 bg-rose-500/15 px-2.5 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/25 focus-visible:outline focus-visible:outline-2 focus-visible:outline-rose-300"
-                          onClick={() => handleDelete(recordId)}
-                          type="button"
-                        >
-                          Confirm delete
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        aria-label={`Delete diagnostic for ${hostname}`}
-                        className="inline-flex shrink-0 items-center justify-center gap-1.5 self-start rounded border border-white/10 px-2.5 py-1.5 text-xs text-slate-400 transition-colors hover:border-rose-500/40 hover:text-rose-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400"
-                        onClick={() => {
-                          setOperationError('');
-                          setConfirmClear(false);
-                          setPendingDeleteId(recordId);
-                        }}
-                        type="button"
-                      >
-                        <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
-                        Delete
-                      </button>
-                    )}
+                      )}
+                    </div>
                   </div>
 
                   <dl className="mt-4 grid grid-cols-2 gap-3 border-t border-white/5 pt-3 sm:grid-cols-3">
