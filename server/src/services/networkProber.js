@@ -41,6 +41,7 @@ export async function probeUrl(targetUrl, options = {}) {
   const isHttps = parsedUrl.protocol === 'https:';
   const port = parsedUrl.port ? parseInt(parsedUrl.port, 10) : (isHttps ? 443 : 80);
   const hostname = parsedUrl.hostname;
+  const requestStart = now();
 
   // 2. Resolve DNS (or reuse pre-validated IP from SSRF validator)
   let resolvedIp = options.validatedIp;
@@ -71,9 +72,6 @@ export async function probeUrl(targetUrl, options = {}) {
     let downloadDuration = 0;
     let totalBytes = 0;
     let isFinished = false;
-
-    // Overall request start
-    const requestStart = now();
 
     const requestOptions = {
       protocol: parsedUrl.protocol,

@@ -30,7 +30,15 @@ function App() {
   const [selectedRunIndex, setSelectedRunIndex] = useState(-1); // -1 = Average; 0, 1, 2 = Individual Run
 
   const { data, loading, error, progress, run } = useDiagnostic();
-  const { history, addRecord } = useDiagnosticHistory();
+  const {
+    history,
+    isLoading: historyIsLoading,
+    storageError,
+    addRecord,
+    getHistoryByHostname,
+    deleteRecord,
+    clearHistory
+  } = useDiagnosticHistory();
 
   const presets = [
     'https://example.com',
@@ -66,6 +74,8 @@ function App() {
   };
 
   const handlePresetClick = (preset) => {
+    if (loading) return;
+
     setInputUrl(preset);
     handleExecute(preset);
   };
@@ -73,16 +83,12 @@ function App() {
   // Find previous runs matching current domain for quick comparison
   const currentHostname = data?.target?.hostname;
   const matchingHistoryRecords = currentHostname
-    ? history.filter(
-        (r) =>
-          r.hostname === currentHostname ||
-          r.result?.target?.hostname === currentHostname
-      )
+    ? getHistoryByHostname(currentHostname).filter((record) => record.result !== data)
     : [];
 
-  const selectedComparisonRecord = comparisonTargetId
-    ? history.find((r) => r.id === comparisonTargetId)
-    : (matchingHistoryRecords.length > 1 ? matchingHistoryRecords[1] : null);
+  const selectedComparisonRecord = matchingHistoryRecords.find(
+    (record) => record.id === comparisonTargetId
+  ) ?? matchingHistoryRecords[0] ?? null;
 
   // If user selected a specific individual run from a 3-run benchmark, display that run; otherwise display average
   const displayedData = (data?.isMultiRun && selectedRunIndex >= 0 && data.runs?.[selectedRunIndex])
@@ -234,8 +240,9 @@ function App() {
                   <button
                     key={p}
                     type="button"
+                    disabled={loading}
                     onClick={() => handlePresetClick(p)}
-                    className="px-2 py-0.5 rounded bg-white/5 border border-white/5 hover:border-white/20 text-slate-300 hover:text-white transition-colors"
+                    className="px-2 py-0.5 rounded bg-white/5 border border-white/5 hover:border-white/20 text-slate-300 hover:text-white transition-colors disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {p.replace('https://', '')}
                   </button>
@@ -361,7 +368,17 @@ function App() {
         {/* TAB 2: DIAGNOSTIC HISTORY */}
         {activeTab === 'history' && (
           <div className="space-y-6">
-            <HistoryPanel />
+            <HistoryPanel
+              history={history}
+              isLoading={historyIsLoading}
+              storageError={storageError}
+              deleteRecord={deleteRecord}
+              clearHistory={clearHistory}
+              getHistoryByHostname={getHistoryByHostname}
+              selectedRecordId={comparisonTargetId}
+              onSelectRecord={setComparisonTargetId}
+              currentResult={data}
+            />
           </div>
         )}
 
