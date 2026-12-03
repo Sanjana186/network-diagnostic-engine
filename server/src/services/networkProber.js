@@ -3,39 +3,54 @@ import http from 'node:http';
 import https from 'node:https';
 import { URL } from 'node:url';
 import { now, diffMs } from '../utils/timer.js';
+import {
+  MAX_RESPONSE_BYTES,
+  MAX_REDIRECTS,
+  validateTargetUrl
+} from '../middleware/ssrfValidator.js';
+
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+
+function roundMs(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    return 0;
+  }
+  return Number(value.toFixed(2));
+}
+
+function createProbeError(code, message, status = 502) {
+  const err = new Error(message);
+  err.code = code;
+  err.status = status;
+  return err;
+}
 
 /**
- * Probes a given URL to measure stage-by-stage network timings:
- * - DNS Lookup
- * - TCP Connection
- * - TLS Handshake (HTTPS only)
- * - Time to First Byte (TTFB)
- * - Data Transfer
- * - Total Duration & Throughput
- * 
- * Supports pre-validated IP injection to prevent DNS Rebinding (TOCTOU) attacks
- * while maintaining strict TLS SNI and certificate validation.
- * 
- * @param {string} targetUrl - URL to probe (must start with http:// or https://)
- * @param {object} [options]
- * @param {string} [options.validatedIp] - Pre-validated safe destination IP from SSRF middleware
- * @param {number} [options.dnsDuration] - Pre-measured DNS resolution duration in ms
- * @param {number} [options.timeout=10000] - Total timeout in milliseconds
- * @returns {Promise<object>} Probe results matching the shared API contract
+ * Executes a single HTTP/HTTPS hop with strict DNS pinning, stage timing isolation,
+ * and streaming response-size enforcement.
  */
-export async function probeUrl(targetUrl, options = {}) {
+async function probeSingleHop(targetUrl, options = {}) {
   const timeoutMs = options.timeout || 10000;
-  
+  const maxResponseBytes =
+    typeof options.maxResponseBytes === 'number' && options.maxResponseBytes > 0
+      ? options.maxResponseBytes
+      : MAX_RESPONSE_BYTES;
+  const followRedirects = options.followRedirects !== false;
+
   // 1. Parse and validate URL
   let parsedUrl;
   try {
     parsedUrl = new URL(targetUrl);
   } catch (err) {
-    throw new Error(`Invalid URL format: ${err.message}`);
+    throw createProbeError('INVALID_URL', `Invalid URL format: ${err.message}`, 400);
   }
 
   if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-    throw new Error(`Unsupported protocol: ${parsedUrl.protocol}. Only http: and https: are allowed.`);
+    throw createProbeError(
+      'UNSUPPORTED_PROTOCOL',
+      `Unsupported protocol: ${parsedUrl.protocol}. Only http: and https: are allowed.`,
+      400
+    );
   }
 
   const isHttps = parsedUrl.protocol === 'https:';
@@ -46,6 +61,7 @@ export async function probeUrl(targetUrl, options = {}) {
   // 2. Resolve DNS (or reuse pre-validated IP from SSRF validator)
   let resolvedIp = options.validatedIp;
   let dnsDuration = options.dnsDuration;
+  const usedPreValidatedDns = Boolean(resolvedIp);
 
   if (!resolvedIp) {
     const dnsStart = now();
@@ -54,24 +70,36 @@ export async function probeUrl(targetUrl, options = {}) {
       resolvedIp = lookupResult.address;
       dnsDuration = diffMs(dnsStart);
     } catch (dnsErr) {
-      throw new Error(`DNS Resolution failed for "${hostname}": ${dnsErr.code || dnsErr.message}`);
+      throw createProbeError(
+        'DNS_RESOLUTION_FAILED',
+        `DNS Resolution failed for "${hostname}": ${dnsErr.code || dnsErr.message}`,
+        502
+      );
     }
-  } else if (typeof dnsDuration !== 'number') {
+  } else if (typeof dnsDuration !== 'number' || !Number.isFinite(dnsDuration) || dnsDuration < 0) {
     dnsDuration = 0;
   }
 
   // 3. Measure TCP, TLS, TTFB, and Data Transfer
   return new Promise((resolve, reject) => {
     let tcpStart = 0n;
+    let tcpEnd = 0n;
     let tcpDuration = 0;
     let tlsStart = 0n;
+    let tlsEnd = 0n;
     let tlsDuration = 0;
-    let ttfbStart = 0n;
+    let finishTime = 0n;
     let ttfbDuration = 0;
     let downloadStart = 0n;
     let downloadDuration = 0;
     let totalBytes = 0;
     let isFinished = false;
+
+    const fail = (err) => {
+      if (isFinished) return;
+      isFinished = true;
+      reject(err);
+    };
 
     const requestOptions = {
       protocol: parsedUrl.protocol,
@@ -96,12 +124,17 @@ export async function probeUrl(targetUrl, options = {}) {
     };
 
     const client = isHttps ? https : http;
-
     const req = client.request(requestOptions);
 
     // Timeout guard
     req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
+      const timeoutErr = createProbeError(
+        'REQUEST_TIMEOUT',
+        `Request timed out after ${timeoutMs}ms`,
+        504
+      );
+      req.destroy(timeoutErr);
+      fail(timeoutErr);
     });
 
     req.on('socket', (socket) => {
@@ -109,9 +142,10 @@ export async function probeUrl(targetUrl, options = {}) {
 
       // Socket is connecting (TCP 3-way handshake)
       socket.on('connect', () => {
+        tcpEnd = now();
         tcpDuration = diffMs(tcpStart);
         if (isHttps) {
-          tlsStart = now();
+          tlsStart = tcpEnd;
         }
       });
 
@@ -119,23 +153,102 @@ export async function probeUrl(targetUrl, options = {}) {
       // Note: servername (SNI) and certificate validation automatically use parsedUrl.hostname
       if (isHttps) {
         socket.on('secureConnect', () => {
-          tlsDuration = diffMs(tlsStart);
+          tlsEnd = now();
+          tlsDuration = tlsStart !== 0n ? diffMs(tlsStart) : 0;
         });
       }
     });
 
-    // Request sent, waiting for first byte of response
+    // Request flushed to socket
     req.on('finish', () => {
-      ttfbStart = now();
+      finishTime = now();
     });
 
     // First byte of response received
     req.on('response', (res) => {
-      ttfbDuration = ttfbStart !== 0n ? diffMs(ttfbStart) : 0;
-      downloadStart = now();
+      const responseStart = now();
+
+      // Ensure TTFB only measures waiting time after connection/TLS AND request flush
+      const handshakeEnd = isHttps ? (tlsEnd || tcpEnd) : tcpEnd;
+      const effectiveTtfbStart =
+        finishTime > handshakeEnd ? finishTime : (handshakeEnd || finishTime);
+      ttfbDuration = effectiveTtfbStart !== 0n ? Number(responseStart - effectiveTtfbStart) / 1e6 : 0;
+      if (ttfbDuration < 0) ttfbDuration = 0;
+
+      // Handle HTTP redirects without buffering redirect bodies
+      if (
+        followRedirects &&
+        REDIRECT_STATUS_CODES.has(res.statusCode) &&
+        typeof res.headers.location === 'string' &&
+        res.headers.location.trim() !== ''
+      ) {
+        if (isFinished) return;
+        isFinished = true;
+        const locationHeader = res.headers.location.trim();
+        res.resume();
+        res.destroy();
+
+        const elapsedInProber = diffMs(requestStart);
+        const hopDns = roundMs(dnsDuration);
+        const hopTcp = roundMs(tcpDuration);
+        const hopTls = roundMs(tlsDuration);
+        const hopTtfb = roundMs(ttfbDuration);
+        const measuredHopTotal = usedPreValidatedDns ? hopDns + elapsedInProber : elapsedInProber;
+        const stageSum = hopDns + hopTcp + hopTls + hopTtfb;
+        const hopTotal = roundMs(Math.max(measuredHopTotal, stageSum));
+
+        resolve({
+          isRedirect: true,
+          statusCode: res.statusCode,
+          location: locationHeader,
+          timings: {
+            dnsLookup: hopDns,
+            tcpConnection: hopTcp,
+            tlsHandshake: hopTls,
+            ttfb: hopTtfb,
+            dataTransfer: 0,
+            totalDuration: hopTotal,
+          },
+        });
+        return;
+      }
+
+      // Early Content-Length check before streaming any body bytes
+      const rawContentLength = res.headers['content-length'];
+      if (rawContentLength !== undefined) {
+        const declaredLength = Number(rawContentLength);
+        if (Number.isFinite(declaredLength) && declaredLength > maxResponseBytes) {
+          const sizeErr = createProbeError(
+            'RESPONSE_TOO_LARGE',
+            `Response size (${declaredLength} bytes) exceeds the maximum allowed limit of ${maxResponseBytes} bytes.`,
+            413
+          );
+          isFinished = true;
+          res.destroy();
+          req.destroy();
+          reject(sizeErr);
+          return;
+        }
+      }
+
+      downloadStart = responseStart;
 
       res.on('data', (chunk) => {
+        if (isFinished) return;
         totalBytes += chunk.length;
+
+        // Enforce streaming response size cap immediately without buffering
+        if (totalBytes > maxResponseBytes) {
+          const sizeErr = createProbeError(
+            'RESPONSE_TOO_LARGE',
+            `Response body exceeded the maximum allowed limit of ${maxResponseBytes} bytes.`,
+            413
+          );
+          isFinished = true;
+          res.destroy();
+          req.destroy();
+          reject(sizeErr);
+        }
       });
 
       res.on('end', () => {
@@ -143,7 +256,18 @@ export async function probeUrl(targetUrl, options = {}) {
         isFinished = true;
 
         downloadDuration = downloadStart !== 0n ? diffMs(downloadStart) : 0;
-        const totalDuration = diffMs(requestStart);
+        const elapsedInProber = diffMs(requestStart);
+
+        const finalDns = roundMs(dnsDuration);
+        const finalTcp = roundMs(tcpDuration);
+        const finalTls = roundMs(tlsDuration);
+        const finalTtfb = roundMs(ttfbDuration);
+        const finalDownload = roundMs(downloadDuration);
+
+        // Include pre-validated DNS duration when DNS ran in middleware prior to probeUrl
+        const measuredTotal = usedPreValidatedDns ? finalDns + elapsedInProber : elapsedInProber;
+        const stageSum = finalDns + finalTcp + finalTls + finalTtfb + finalDownload;
+        const totalDuration = roundMs(Math.max(measuredTotal, stageSum));
 
         // Throughput calculation: (Bytes * 8) / (downloadDuration in ms) = Kbps
         let throughputKbps = 0;
@@ -152,48 +276,188 @@ export async function probeUrl(targetUrl, options = {}) {
         }
 
         resolve({
-          target: {
-            url: targetUrl,
-            protocol: parsedUrl.protocol,
-            hostname: hostname,
-            ip: resolvedIp,
-            port: port,
-          },
-          timings: {
-            dnsLookup: dnsDuration,
-            tcpConnection: tcpDuration,
-            tlsHandshake: tlsDuration,
-            ttfb: ttfbDuration,
-            dataTransfer: downloadDuration,
-            totalDuration: totalDuration,
-          },
-          metrics: {
-            statusCode: res.statusCode,
-            contentLengthBytes: totalBytes,
-            throughputKbps: throughputKbps,
-            httpVersion: res.httpVersion,
+          isRedirect: false,
+          result: {
+            target: {
+              url: targetUrl,
+              protocol: parsedUrl.protocol,
+              hostname: hostname,
+              ip: resolvedIp,
+              port: port,
+            },
+            timings: {
+              dnsLookup: finalDns,
+              tcpConnection: finalTcp,
+              tlsHandshake: finalTls,
+              ttfb: finalTtfb,
+              dataTransfer: finalDownload,
+              totalDuration: totalDuration,
+            },
+            metrics: {
+              statusCode: res.statusCode,
+              contentLengthBytes: totalBytes,
+              throughputKbps: throughputKbps,
+              httpVersion: res.httpVersion,
+            },
           },
         });
       });
 
       res.on('error', (resErr) => {
-        if (!isFinished) {
-          isFinished = true;
-          reject(new Error(`Response streaming error: ${resErr.message}`));
-        }
+        fail(createProbeError('RESPONSE_STREAM_ERROR', `Response streaming error: ${resErr.message}`, 502));
       });
     });
 
     req.on('error', (reqErr) => {
-      if (!isFinished) {
-        isFinished = true;
-        reject(new Error(`Connection failed: ${reqErr.code || reqErr.message}`));
+      if (reqErr && reqErr.code && reqErr.status) {
+        fail(reqErr);
+        return;
       }
+      fail(createProbeError('CONNECTION_FAILED', `Connection failed: ${reqErr.code || reqErr.message}`, 502));
     });
 
     // Send the request
     req.end();
   });
+}
+
+/**
+ * Probes a given URL to measure stage-by-stage network timings:
+ * - DNS Lookup
+ * - TCP Connection
+ * - TLS Handshake (HTTPS only)
+ * - Time to First Byte (TTFB)
+ * - Data Transfer
+ * - Total Duration & Throughput
+ *
+ * Supports:
+ * - Pre-validated IP injection to prevent DNS Rebinding (TOCTOU) attacks
+ * - Streaming response-size enforcement without buffering
+ * - SSRF-validated redirect handling with DNS pinning on every hop
+ *
+ * @param {string} targetUrl - URL to probe (must start with http:// or https://)
+ * @param {object} [options]
+ * @param {string} [options.validatedIp] - Pre-validated safe destination IP from SSRF middleware
+ * @param {number} [options.dnsDuration] - Pre-measured DNS resolution duration in ms
+ * @param {number} [options.timeout=10000] - Per-hop timeout in milliseconds
+ * @param {number} [options.maxResponseBytes] - Maximum allowed response body bytes
+ * @param {number} [options.maxRedirects] - Maximum number of redirects to follow
+ * @param {boolean} [options.followRedirects=true] - Whether to follow 3xx redirects
+ * @param {Function} [options.validateRedirect] - Async SSRF validator for redirect destinations
+ * @returns {Promise<object>} Probe results matching the shared API contract
+ */
+export async function probeUrl(targetUrl, options = {}) {
+  const maxRedirects =
+    typeof options.maxRedirects === 'number' && options.maxRedirects >= 0
+      ? options.maxRedirects
+      : MAX_REDIRECTS;
+  const validateRedirect =
+    typeof options.validateRedirect === 'function' ? options.validateRedirect : validateTargetUrl;
+
+  let currentUrl = targetUrl;
+  let currentIp = options.validatedIp;
+  let currentDnsDuration = options.dnsDuration;
+  let redirectCount = 0;
+  const visitedUrls = new Set([currentUrl]);
+  const redirects = [];
+
+  const accumulatedTimings = {
+    dnsLookup: 0,
+    tcpConnection: 0,
+    tlsHandshake: 0,
+    ttfb: 0,
+    dataTransfer: 0,
+    totalDuration: 0,
+  };
+
+  while (true) {
+    const hop = await probeSingleHop(currentUrl, {
+      ...options,
+      validatedIp: currentIp,
+      dnsDuration: currentDnsDuration,
+    });
+
+    if (!hop.isRedirect) {
+      const finalResult = hop.result;
+
+      // If redirects occurred, aggregate timings across all hops so totalDuration remains consistent
+      if (redirectCount > 0) {
+        const dnsLookup = roundMs(accumulatedTimings.dnsLookup + finalResult.timings.dnsLookup);
+        const tcpConnection = roundMs(accumulatedTimings.tcpConnection + finalResult.timings.tcpConnection);
+        const tlsHandshake = roundMs(accumulatedTimings.tlsHandshake + finalResult.timings.tlsHandshake);
+        const ttfb = roundMs(accumulatedTimings.ttfb + finalResult.timings.ttfb);
+        const dataTransfer = roundMs(accumulatedTimings.dataTransfer + finalResult.timings.dataTransfer);
+        const stageSum = dnsLookup + tcpConnection + tlsHandshake + ttfb + dataTransfer;
+        const summedTotal = accumulatedTimings.totalDuration + finalResult.timings.totalDuration;
+        const totalDuration = roundMs(Math.max(summedTotal, stageSum));
+
+        finalResult.timings = {
+          dnsLookup,
+          tcpConnection,
+          tlsHandshake,
+          ttfb,
+          dataTransfer,
+          totalDuration,
+        };
+        finalResult.target.redirectCount = redirectCount;
+        finalResult.target.redirects = redirects;
+      }
+
+      return finalResult;
+    }
+
+    // Redirect encountered: enforce hop limit
+    if (redirectCount >= maxRedirects) {
+      throw createProbeError(
+        'TOO_MANY_REDIRECTS',
+        `Request exceeded maximum allowed redirect limit of ${maxRedirects}.`,
+        502
+      );
+    }
+
+    // Resolve relative or absolute redirect target
+    let resolvedRedirectUrl;
+    try {
+      resolvedRedirectUrl = new URL(hop.location, currentUrl).href;
+    } catch {
+      throw createProbeError(
+        'INVALID_REDIRECT_URL',
+        `Server returned an invalid redirect Location header: "${hop.location}".`,
+        502
+      );
+    }
+
+    // Re-validate every redirect target through full SSRF rules + DNS resolution
+    const validatedNext = await validateRedirect(resolvedRedirectUrl);
+
+    if (visitedUrls.has(validatedNext.normalizedUrl)) {
+      throw createProbeError(
+        'REDIRECT_LOOP',
+        `Redirect loop detected while following redirect to ${validatedNext.normalizedUrl}.`,
+        502
+      );
+    }
+
+    // Accumulate hop timings
+    accumulatedTimings.dnsLookup += hop.timings.dnsLookup;
+    accumulatedTimings.tcpConnection += hop.timings.tcpConnection;
+    accumulatedTimings.tlsHandshake += hop.timings.tlsHandshake;
+    accumulatedTimings.ttfb += hop.timings.ttfb;
+    accumulatedTimings.dataTransfer += hop.timings.dataTransfer;
+    accumulatedTimings.totalDuration += hop.timings.totalDuration;
+
+    redirects.push({
+      from: currentUrl,
+      to: validatedNext.normalizedUrl,
+      statusCode: hop.statusCode,
+    });
+
+    visitedUrls.add(validatedNext.normalizedUrl);
+    currentUrl = validatedNext.normalizedUrl;
+    currentIp = validatedNext.ip;
+    currentDnsDuration = validatedNext.dnsDuration;
+    redirectCount += 1;
+  }
 }
 
 export default {

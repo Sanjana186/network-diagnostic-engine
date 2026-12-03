@@ -3,6 +3,17 @@ import ipaddr from 'ipaddr.js';
 
 const IPV6_GLOBAL_UNICAST = ipaddr.parseCIDR('2000::/3');
 
+// Security policy constants shared with networkProber and diagnosticController
+export const MAX_RESPONSE_BYTES = 5 * 1024 * 1024; // 5 MB
+export const MAX_REDIRECTS = 5;
+
+function createValidationError(status, code, message) {
+  const err = new Error(message);
+  err.status = status;
+  err.code = code;
+  return err;
+}
+
 function sendError(res, status, error, message) {
   return res.status(status).json({ error, message });
 }
@@ -85,16 +96,21 @@ function getUrlValidationError(inputUrl) {
   return { url };
 }
 
-export async function ssrfValidator(req, res, next) {
-  const inputUrl = req.body && req.body.url;
-
+/**
+ * Validates a target URL against SSRF rules (protocol, credentials, port, DNS resolution,
+ * and public-IP-only enforcement). Reusable for both initial requests and redirect hops.
+ *
+ * @param {string} inputUrl
+ * @returns {Promise<{ normalizedUrl: string, hostname: string, ip: string, dnsDuration: number }>}
+ */
+export async function validateTargetUrl(inputUrl) {
   if (typeof inputUrl !== 'string' || inputUrl.trim() === '') {
-    return sendError(res, 400, 'INVALID_URL', 'A non-empty url string is required.');
+    throw createValidationError(400, 'INVALID_URL', 'A non-empty url string is required.');
   }
 
   const validation = getUrlValidationError(inputUrl.trim());
   if (validation.error) {
-    return sendError(res, 400, validation.error, validation.message);
+    throw createValidationError(400, validation.error, validation.message);
   }
 
   const url = validation.url;
@@ -112,8 +128,7 @@ export async function ssrfValidator(req, res, next) {
     try {
       addresses = await dns.lookup(hostname, { all: true, verbatim: true });
     } catch {
-      return sendError(
-        res,
+      throw createValidationError(
         502,
         'DNS_RESOLUTION_FAILED',
         'The target hostname could not be resolved.'
@@ -128,8 +143,7 @@ export async function ssrfValidator(req, res, next) {
     addresses.length === 0 ||
     addresses.some((entry) => !entry || typeof entry.address !== 'string')
   ) {
-    return sendError(
-      res,
+    throw createValidationError(
       502,
       'DNS_RESOLUTION_FAILED',
       'The target hostname did not resolve to any IP addresses.'
@@ -138,22 +152,42 @@ export async function ssrfValidator(req, res, next) {
 
   // Validate every answer before choosing one, so a safe answer cannot hide an unsafe one.
   if (addresses.some(({ address }) => !isPublicAddress(address))) {
-    return sendError(
-      res,
+    throw createValidationError(
       403,
       'SSRF_BLOCKED',
       'The target resolves to a non-public or special-use IP address.'
     );
   }
 
-  req.normalizedUrl = url.href;
-  req.targetHostname = hostname;
-  req.validatedTarget = {
+  return {
+    normalizedUrl: url.href,
+    hostname,
     ip: addresses[0].address,
     dnsDuration
   };
+}
 
-  return next();
+export async function ssrfValidator(req, res, next) {
+  const inputUrl = req.body && req.body.url;
+
+  try {
+    const validated = await validateTargetUrl(inputUrl);
+    req.normalizedUrl = validated.normalizedUrl;
+    req.targetHostname = validated.hostname;
+    req.validatedTarget = {
+      ip: validated.ip,
+      dnsDuration: validated.dnsDuration
+    };
+
+    return next();
+  } catch (err) {
+    return sendError(
+      res,
+      err.status || 400,
+      err.code || 'INVALID_URL',
+      err.message || 'Invalid target URL.'
+    );
+  }
 }
 
 export default ssrfValidator;
